@@ -8,7 +8,9 @@ An arbitrage-free implied-volatility surface from bid/ask vol quotes:
 - all expiries are fitted jointly (`fit.py`) to vol intervals (`likelihood.py`) with a heavy-tailed
   term-structure prior and hard butterfly / Lee / calendar constraints, by a Gauss–Newton SQP (`sqp.py`);
 - family per expiry, bump scale and term-structure scale are chosen by Laplace evidence;
-- `surface.Surface` completes the surface between and beyond the expiries from prices.
+- events (`events.py`) are jumps on the background found from the forward ATF variance and kept by evidence;
+- the delivered surface (`surface.MixtureSurface`) averages prices over the best model and its neighbours,
+  weighted by evidence; `surface.Surface` completes each model between and beyond the expiries from prices.
 
 The local-vol model (SSVI × local-variance B-splines, Dupire) lives on branch `localvol-v1`.
 
@@ -40,7 +42,15 @@ The local-vol model (SSVI × local-variance B-splines, Dupire) lives on branch `
    martingale extension after the last). Do not interpolate vols or parameters across T for delivery.
 7. **Model selection uses the free energy** (Laplace evidence), not χ² or coverage. Compare F only on the
    same quotes and the same bump grid.
-8. **Quote time comes from the file** (`last_trade_time`); SPX AM expiries settle at 09:30 ET, others at 16:00.
+8. **One prior factor per parameter.** The first expiry has its slice prior; a later one a random-walk step from
+   its predecessor for what they share (`pair_maps`) and its slice prior for the rest (`_prior_spec`). Never
+   put a prior on a quantity a slice does not have (e.g. the bumps of an S3 slice): a density on an identity
+   rewards lam -> 0 without end, which is what the first version did.
+9. **Events act on prices of later expiries only**, as independent martingale jumps; the calendar constraints
+   stay on the backgrounds (sufficient by Jensen and convex order). Convolve out-of-the-money options
+   (`convolve_otm`), never in-the-money calls, or the deep wings lose their precision.
+10. **Average prices, never vols or parameters**, across models: that is what keeps the average arbitrage-free.
+11. **Quote time comes from the file** (`last_trade_time`); SPX AM expiries settle at 09:30 ET, others at 16:00.
 
 ## Conventions
 
@@ -60,10 +70,11 @@ The local-vol model (SSVI × local-variance B-splines, Dupire) lives on branch `
 ```bash
 pip install -r requirements.txt
 export PYTHONPATH=src
-pytest -q                                   # ~2 min
+pytest -q                                   # ~1 min
 python exp/07_single_name.py --shocks       # the single-name stress harness
 python -m volsurf fit data/SPX_20261119_1522.json --out results/tmp --spx-study
 ./reproduce.sh                              # quick; ./reproduce.sh full adds the warp study
 ```
 
-An SPX day (2,750 quotes on nine expiries) fits in 1–2 minutes on one core.
+An SPX day (2,750 quotes on nine expiries) fits in 1–2 minutes on one core; the 16-expiry synthetic single
+name with its earnings event in about 8.

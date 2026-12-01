@@ -57,6 +57,8 @@
  "z_range": null,
  "warp": 0.75,
  "lam_grid": [
+  0.015625,
+  0.03125,
   0.0625,
   0.125,
   0.25,
@@ -65,5 +67,11 @@
  ],
  "refine_families": true,
  "refine_window": 25.0,
- "max_iter": 150
+ "search_sweeps": 2,
+ "search_min_gain": 1.0,
+ "max_iter": 150,
+ "average_window": 10.0,
+ "max_events": 2,
+ "event_ratio": 2.0,
+ "event_candidates": 2
 }

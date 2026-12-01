@@ -14,7 +14,12 @@ each expiry, the bump scale, the term-structure smoothness — is chosen by Baye
 - **No static arbitrage:** Durrleman's butterfly condition and Lee's wing bound per expiry, total variance rising
   in T at every strike between expiries, all as hard constraints; between and beyond the expiries the surface is
   built from prices so that the guarantees carry over.
-- **Error bars on the output:** the Laplace posterior gives the uncertainty of every fitted vol.
+- **Events as jumps on a clean background:** an earnings date is found from the term structure (no calendar of
+  dates needed) and modelled as a bimodal or Gaussian jump, so the expiries after it keep simple, smooth
+  backgrounds and the W smile comes out of the jump.
+- **Stable under small changes of the quotes:** the delivered surface is the evidence-weighted average of the
+  best model and its neighbours, so a family choice that flips moves weights, not the surface.
+- **Error bars on the output:** the Laplace posterior plus the spread between averaged models.
 
 The local-volatility model this repository started with (SSVI × local-variance B-splines, Dupire PDE) is kept on
 branch [`localvol-v1`](../../tree/localvol-v1).
@@ -49,12 +54,28 @@ two-sided quote),
 flat inside a wide spread, quadratic outside it, censored for one-sided quotes, convex in σ. Errors are in vol,
 where the far wings carry wide error bars instead of the near-zero vegas that break price-space fits.
 
-**Priors.**
-- per expiry: weak priors on σ₀, s₂, ln c₂; for C5 and up, ln(C±) around the S3 wings of the same (s₂, c₂);
-  bumps γ ~ N(0, τ²), τ chosen per expiry by evidence;
-- term structure: a heavy-tailed (Cauchy) random walk in ln T on y = (ln σ₀, s₂, ln c₂, ln C₊, ln C₋, γ), the
-  bumps compared in the finest level so expiries of different families line up. The heavy tail lets a real
-  break through (an event) and smooths everything else. Its scale λ is chosen by evidence.
+**Priors.** Each parameter has exactly one prior factor, so the joint prior is a normalized density for any
+assignment of families and the evidence can compare them:
+- the first expiry: weak priors on σ₀, s₂, ln c₂; for C5 and up, ln(C±) around the S3 wings of the same
+  (s₂, c₂); bumps γ ~ N(0, τ²), τ per expiry by evidence;
+- every later expiry: a heavy-tailed (Cauchy) random-walk step in ln T from its predecessor for each quantity
+  the two share — (ln σ₀, s₂, ln c₂) always, ln C± if neither is S3, the bumps in the coarser family's space —
+  and its own slice prior for the rest (the bump directions its predecessor lacks; wings after an S3). The
+  heavy tail lets a real break through and smooths everything else; the scale λ is chosen by evidence.
+
+(A first version compared quantities one side did not have — the bumps of an S3 slice, identically zero — which
+puts a density on an identity and rewarded λ → 0 without end. The one-factor-per-parameter rule removes that.)
+
+**Events** (`events.py`). An event between T_{j−1} and T_j multiplies every later expiry's price by an
+independent martingale jump e^Y: c_i(k) = E[e^Y c_bg,i(k − Y)] for i ≥ j, where c_bg,i is the fitted curve, now a
+background. Two laws: Gaussian (one parameter) and bimodal, ½N(a + μ, b²) + ½N(−a + μ, b²) (two parameters),
+the one that makes a W smile. Prices are computed by Gauss–Hermite quadrature of out-of-the-money options (puts
+below the forward, calls above, so the deep wings keep full precision) and inverted to vols. No arbitrage
+carries over: a mixture of independent martingale jumps keeps call curves convex, and
+E[e^Y c(k − Y)] ≥ c(k) (Jensen) while convolution preserves the order of call curves, so the background
+calendar constraints suffice. Candidates are the intervals whose forward ATF variance exceeds twice the median;
+an event is kept if it lowers the free energy, and the expiries after it then re-choose their families as
+backgrounds.
 
 **Constraints (hard).**
 - per expiry: Durrleman's g ≥ 0 (written in f) on a grid uniform in u that reaches three times the bump range,
@@ -65,14 +86,21 @@ where the far wings carry wide error bars instead of the near-zero vegas that br
 Small margins (g ≥ 10⁻³, w_{i+1} ≥ (1 + 10⁻⁵) w_i) keep the conditions true between grid points.
 
 **Fit.** A Gauss–Newton SQP: each step solves a QP with the linearized constraints (quadprog on a working set
-of nearly active rows; OSQP as fallback) with Levenberg–Marquardt damping and an ℓ₁ merit function. The
-Hessian couples only neighbouring expiries. The procedure:
+of nearly active rows, scaled to unit diagonal and unit-norm rows; OSQP as fallback) with Levenberg–Marquardt
+damping and an ℓ₁ merit function. The Hessian couples only neighbouring expiries. The procedure:
 1. each expiry alone, every family, the bump scale τ by evidence → the start and a family per expiry;
 2. the joint fit for each λ in a grid, λ by evidence;
-3. each expiry one family up and down (where plausible), kept when the joint evidence improves;
-4. the Laplace covariance and the complete surface.
+3. events, as above;
+4. families by sweeps of conditional moves: each expiry (and each pair of neighbours sharing a family) one
+   family up or down, scored by its conditional free energy — a fit of a window of three or four expiries with
+   the rest held, whose differences approximate those of the full free energy — and taken if it gains more than
+   one nat; then one full joint fit checks the result, and λ is refined by halving / doubling;
+5. **the model average:** every fit within 10 nats of the best, and every one-move neighbour of the best (scored
+   conditionally), weighted by exp(−F). Prices are averaged, which keeps the surface free of arbitrage (a convex
+   combination of arbitrage-free call surfaces is one) and makes it continuous in the quotes. Error bars are the
+   within-model Laplace variance plus the spread between models.
 
-**The complete surface** (`surface.Surface`):
+**The complete surface** (`surface.Surface`, averaged by `surface.MixtureSurface`):
 - at an expiry: the fitted curve;
 - between expiries: call prices interpolated linearly in T, which keeps convexity in strike and monotonicity
   in T exactly;
@@ -89,13 +117,17 @@ Three Cboe snapshots (13, 17 and 19 November 2026), the nine monthly expiries, e
 
 | day | quotes | families (by expiry) | λ | inside bid–ask | price RMS (half-spreads) | band misses | arbitrage-free | minutes |
 |---|---|---|---|---|---|---|---|---|
-| 13 Nov | 2,750 | C12 C12 C8 C8 C8 C8 C8 C8 C12 | 0.125 | 99.64% | 0.37 | 7 | yes | 1.0 |
-| 17 Nov | 2,750 | C16 C16 C16 C16 C12 C12 C12 C12 C12 | 0.25 | 99.82% | 0.25 | 5 | yes | 1.8 |
-| 19 Nov | 2,768 | C16 C16 C16 C16 C16 C16 C16 C8 C8 | 0.25 | 99.67% | 0.29 | 7 | yes | 2.0 |
+| 13 Nov | 2,750 | C12 C12 C12 C12 C8 C8 C8 C8 C16 | 0.25 | 99.82% | 0.28 | 4 | yes | 1.3 |
+| 17 Nov | 2,750 | C12 C16 C16 C16 C12 C12 C12 C12 C8 | 0.125 | 99.78% | 0.25 | 5 | yes | 1.9 |
+| 19 Nov | 2,768 | C16 × 9 | 0.25 | 99.60% | 0.28 | 10 | yes | 2.0 |
 
-The local-vol model on the same quotes: 88.0 / 90.9 / 92.8% inside, price RMS 1.09 / 0.91 / 0.89 half-spreads,
-12–19 minutes. S3 and C5 alone cannot fit SPX (free energies 10³–10⁵ times larger); the evidence wants 12–16
-parameters per expiry, as Klassen reports. Posterior error bars on the ATF vol are 0.005–0.07 vol points.
+(Families of the best model; the delivered surface averages 2–9 models.) No event is found on SPX. The local-vol
+model on the same quotes: 88.0 / 90.9 / 92.8% inside, price RMS 1.09 / 0.91 / 0.89 half-spreads, 12–19
+minutes. S3 and C5 alone cannot fit SPX; the evidence wants 12–16 parameters per expiry, as Klassen reports.
+
+Stability (19 Nov, every two-sided quote moved by ±0.1 half-width at random, refitted): the at-the-money core
+(−4 to +2.5 ATM standard deviations) moves 0.004–0.017 vol points RMS per expiry, at most 0.04 of a half-width;
+the largest move anywhere is 0.4 vol points, in the far put wing where half-widths are several vol points.
 Figures per day in `results/days/<day>/`: `fit_vs_bidask.png`, `smiles.png`, `surface_3d.png`.
 
 ### Single-name stress test
@@ -103,28 +135,35 @@ Figures per day in `results/days/<day>/`: `fit_vs_bidask.png`, `smiles.png`, `su
 `exp/07_single_name.py`: a synthetic single name with 16 expiries (weeklies to 2 years), an earnings jump,
 dollar strikes, tick-rounded spreads and ask-only wings, 1,270 rows, fitted on every row.
 
-| | parametric (this) | local vol (`localvol-v1`) |
-|---|---|---|
-| price RMS (half-spreads) | 0.37 | 0.35 |
-| band misses / ask breaches | 5 / 0 | 10 / 1 |
-| IV error vs truth, RMS / max (vol pts) | 0.38 / 3.05 | 0.58 / 5.95 |
-| refit after ±0.1 half-spread shocks, RMS implied-vol move (vol pts) | 0.21 / 0.25 (max 1.4) | — (local vol moved 0.36–0.46) |
-| arbitrage-free | yes | yes |
-| seconds | 447 | 739 |
+| | parametric with events (this) | parametric, no events (previous) | local vol (`localvol-v1`) |
+|---|---|---|---|
+| price RMS (half-spreads) | 0.32 | 0.37 | 0.35 |
+| band misses / ask breaches | 1 / 0 | 5 / 0 | 10 / 1 |
+| IV error vs truth, RMS / max (vol pts) | 0.40 / 2.67 | 0.38 / 3.05 | 0.58 / 5.95 |
+| refit after ±0.1 half-spread shocks: RMS / max implied-vol move (vol pts) | 0.04–0.09 / 0.36 | 0.21–0.25 / 1.4 | (local vol moved 0.36–0.46) |
+| arbitrage-free | yes | yes | yes |
+| seconds | 518 | 447 | 739 |
 
-Evidence picks S3 for the three weeklies before the event, C12 and C8 across it and C5 for the long expiries
-(term-structure scale λ = 0.0625, the low end of the grid). 16 expiries take longer than SPX's 9 because the
-family refinement re-fits the whole surface for each candidate change.
+The event is found where the truth has it (between the 11 and 18 December expiries), bimodal, a = 0.149 and
+b = 0.031 against the truth's ±0.15 log-moves blurred by 0.025. The backgrounds then need C5 before the event,
+C8/C12 for the next eight expiries and C5 after; the same families, λ and event are chosen in the base and both
+shocked fits. Every error against the truth is inside the quotes' half-widths (RMS 0.2–0.5 of a half-width per
+expiry, never more than 0.93): the book's spreads, not the model, set the accuracy. The previous version's shock
+moves were concentrated in the post-event expiries, where C12 bumps were imitating the event's W shape.
 
 ### Known limitations
 
-- **c₂ > 0.** An ATF vol maximum (a W smile before an event) is outside every family; the post-event expiries
-  of the synthetic book sit at small c₂ and carry the largest vol errors. The Klassen answer — an event as a
-  jump on a clean background — is the next step.
+- **Speed on single names:** a 16-expiry book takes about 8 minutes (an SPX day 1–2); most of it is the family
+  sweeps after an event, where every price needs a Gauss–Hermite convolution and an implied-vol inversion.
+- **Local optima:** the joint problem is not convex. The search fits from several starts (per-expiry ladders,
+  background re-choice, warm starts) and keeps the best, but a different start can still land in a different
+  optimum; the model average hides small switches, not large ones.
+- **Event candidates** come from the forward ATF variance (twice the median); a small event spread over a long
+  interval would not be tried.
 - **Implied vol between expiries** comes from prices interpolated linearly in T: arbitrage-free, but its slope
-  in T changes at each expiry (visible as faint ridges in `surface_3d.png`).
-- **Laplace error bars** ignore active constraints and the family choice: they are tight conditional
-  uncertainties, not a full model average.
+  in T changes at each expiry (faint ridges in `surface_3d.png`).
+- **Error bars** are Laplace (active constraints ignored) plus the spread over the averaged models; on the
+  synthetic book the shock moves are 0.1–0.7 of them, so they are not too tight.
 
 ## Quick start
 
@@ -164,7 +203,7 @@ res = fit_vols([
 Vols are decimals; a missing bid or ask (NaN) makes the quote one-sided; with mid vols only, give
 `half_spread`. From a CSV with one row per strike: `python -m volsurf fit-vols vols.csv --out DIR`.
 
-Tests: `pytest -q` (about 2 minutes; `-m "not slow"` skips the end-to-end fits). `./reproduce.sh` rebuilds
+Tests: `pytest -q` (about 1 minute; `-m "not slow"` skips the end-to-end fits). `./reproduce.sh` rebuilds
 `results/`.
 
 ## Repository
@@ -186,9 +225,10 @@ Tests: `pytest -q` (about 2 minutes; `-m "not slow"` skips the end-to-end fits).
 | `curves` | the ladder S3 ⊂ C5 ⊂ C8 ⊂ C12 ⊂ C16, bump grids |
 | `arbitrage` | butterfly, positivity, Lee and backbone constraints |
 | `slicefit` | one expiry: every family, evidence |
-| `fit` | the joint fit, term-structure prior, calendar constraints, the whole procedure |
+| `fit` | the joint fit, term-structure prior, calendar constraints, family search, model average |
+| `events` | events as jumps on the background: laws, convolution, detection inputs |
 | `sqp` | Gauss–Newton SQP with hard inequality constraints |
-| `surface` | the complete arbitrage-free surface and error bars |
+| `surface` | the complete arbitrage-free surface, the model average, error bars |
 | `diagnostics` | coverage, price score, arbitrage checks |
 | `synthetic` | single-name books with a known truth |
 | `plotting`, `pipeline` | figures; one day end to end |

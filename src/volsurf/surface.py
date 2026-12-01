@@ -22,6 +22,8 @@ import numpy as np
 
 from .black import call, implied_w
 from .slicefit import from_free
+from .events import mixture, convolve_calls, convolve_otm
+from .black import implied_w_otm, otm
 
 _GH_X, _GH_W = np.polynomial.hermite_e.hermegauss(48)
 _GH_W = _GH_W / _GH_W.sum()
@@ -33,26 +35,51 @@ class Surface:
         self.T = jp.T.copy(); self.nT = len(self.T)
         self.curves = [s.curve for s in jp.sl]
         self.p = jp.params(self.x)
+        self.events = jp.events
+        self.event_x = [e.copy() for e in jp.event_x(self.x)]
+        self.comps = [mixture(self.events, self.event_x, i) for i in range(self.nT)]
         self.cov = cov                    # posterior covariance in free coordinates (or None)
         self.info = info or [{} for _ in range(self.nT)]
-        th = np.array([c.total_variance(np.array([0.0]), p)[0] for c, p in zip(self.curves, self.p)])
+        th = np.array([self.w_slice(i, np.array([0.0]))[0] for i in range(self.nT)])
         self.theta = th
         self.rate_after = max((th[-1] - th[-2]) / (self.T[-1] - self.T[-2]), 0.25 * th[-1] / self.T[-1]) \
             if self.nT > 1 else th[-1] / self.T[-1]
         self.short_ok = self._short_ok()
 
     # ---------------------------------------------------------------- at the expiries
-    def w_slice(self, i, k, p=None):
+    def w_bg(self, i, k, p=None):
+        """Total variance of the background curve of expiry i (the fitted curve without events)."""
         return self.curves[i].total_variance(np.asarray(k, float), self.p[i] if p is None else p)
 
-    def iv_slice(self, i, k, p=None):
-        return np.sqrt(np.maximum(self.w_slice(i, k, p), 0) / self.T[i])
+    def c_slice(self, i, k, p=None, comps=None):
+        """Delivered normalized calls of expiry i: the background, convolved with the jumps of earlier events."""
+        k = np.asarray(k, float); p = self.p[i] if p is None else p
+        comps = self.comps[i] if comps is None else comps
+        if comps:
+            return convolve_calls(lambda kk: call(kk, self.w_bg(i, kk, p)), k, comps)
+        return call(k, self.w_bg(i, k, p))
 
-    def c_slice(self, i, k, p=None):
+    def w_slice(self, i, k, p=None, comps=None):
         k = np.asarray(k, float)
-        return call(k, self.w_slice(i, k, p))
+        comps = self.comps[i] if comps is None else comps
+        if comps:
+            o = convolve_otm(lambda kk: self.w_bg(i, kk, p), k, comps)
+            return implied_w_otm(k, np.maximum(o, 1e-300))
+        return self.w_bg(i, k, p)
+
+    def otm_slice(self, i, k):
+        """Out-of-the-money prices of expiry i (puts for k < 0, calls for k >= 0), accurate in the wings."""
+        k = np.asarray(k, float)
+        if self.comps[i]:
+            return convolve_otm(lambda kk: self.w_bg(i, kk), k, self.comps[i])
+        return otm(k, self.w_bg(i, k))
+
+    def iv_slice(self, i, k, p=None, comps=None):
+        return np.sqrt(np.maximum(self.w_slice(i, k, p, comps), 0) / self.T[i])
 
     def _short_ok(self, zmax=60.0):
+        if self.comps[0]:
+            return False                                  # an event before the first expiry: mix prices instead
         c, p = self.curves[0], self.p[0]
         z = np.linspace(-zmax, zmax, 4001)
         f0, f1, _ = c.f(z, p)
@@ -88,7 +115,7 @@ class Surface:
         j = np.searchsorted(self.T, T)
         if j < self.nT and np.isclose(T, self.T[j], rtol=0, atol=1e-12):
             return self.w_slice(j, k)
-        if j == 0 and self.short_ok and T > 0:
+        if j == 0 and self.short_ok and T > 0 and not self.comps[0]:
             p0 = self.p[0]; z = k / (p0[0] * np.sqrt(T))
             return p0[0] ** 2 * T * self.curves[0].f(z, p0)[0]
         return implied_w(k, self.calls(k, T), hi=50.0)
@@ -98,16 +125,23 @@ class Surface:
 
     # ---------------------------------------------------------------- error bars
     def iv_error(self, i, k):
-        """Posterior standard deviation of the implied vol of expiry i at log-moneyness k (Laplace)."""
+        """Posterior standard deviation of the implied vol of expiry i at log-moneyness k (Laplace), including
+        the uncertainty of the events that act on it."""
         if self.cov is None:
             raise ValueError("no posterior covariance: build the Surface with cov")
-        jp = self.jp; sl = slice(jp.off[i], jp.off[i + 1]); xi = self.x[sl]
-        fam = jp.sl[i].family; v0 = self.iv_slice(i, k)
-        G = np.empty((len(np.atleast_1d(k)), len(xi)))
-        for j in range(len(xi)):
-            h = 1e-6 * max(1.0, abs(xi[j])); e = np.zeros(len(xi)); e[j] = h
-            G[:, j] = (self.iv_slice(i, k, from_free(fam, xi + e)) - v0) / h
-        C = self.cov[sl, sl]
+        jp = self.jp; k = np.atleast_1d(np.asarray(k, float))
+        idx = list(range(jp.off[i], jp.off[i + 1]))
+        for e, ev in enumerate(self.events):
+            if i >= ev.j:
+                idx += list(range(jp.eoff[e], jp.eoff[e + 1]))
+        v0 = self.iv_slice(i, k)
+        G = np.empty((len(k), len(idx)))
+        for col, j in enumerate(idx):
+            x = self.x.copy(); h = 1e-6 * max(1.0, abs(x[j])); x[j] += h
+            p = from_free(jp.sl[i].family, x[jp.off[i]:jp.off[i + 1]])
+            comps = mixture(self.events, jp.event_x(x), i)
+            G[:, col] = (self.iv_slice(i, k, p, comps) - v0) / h
+        C = self.cov[np.ix_(idx, idx)]
         return np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", G, C, G), 0.0))
 
     # ---------------------------------------------------------------- checks
@@ -134,3 +168,62 @@ class Surface:
             prev = c
         return dict(min_butterfly=bf, min_calendar=cal, short_end="z-scaled" if self.short_ok else "price-mixed",
                     worst_at=where)
+
+
+class MixtureSurface:
+    """Bayesian model average of several fitted surfaces (weights proportional to their evidence).
+
+    Prices are averaged, so the average is free of static arbitrage whenever every member is (a convex
+    combination of call-price surfaces that are convex in strike and increasing in maturity is both). Averaging
+    instead of selecting makes the output continuous in the quotes: a family or scale choice that flips under a
+    small change of the data moves the weights a little instead of switching the surface."""
+
+    def __init__(self, members, weights):
+        o = np.argsort(-np.asarray(weights))
+        self.members = [members[j] for j in o]; self.weights = np.asarray(weights, float)[o]
+        self.weights /= self.weights.sum()
+        b = self.members[0]
+        self.T, self.nT, self.jp, self.curves, self.p = b.T, b.nT, b.jp, b.curves, b.p
+        self.comps, self.events, self.info = b.comps, b.events, b.info
+        self.cov = b.cov
+        self.theta = np.array([self.w_slice(i, np.array([0.0]))[0] for i in range(self.nT)])
+        self.short_ok = all(m.short_ok for m in self.members)
+
+    def _avg(self, fn):
+        return sum(w * fn(m) for w, m in zip(self.weights, self.members))
+
+    def otm_slice(self, i, k):
+        return self._avg(lambda m: m.otm_slice(i, k))
+
+    def c_slice(self, i, k):
+        return self._avg(lambda m: m.c_slice(i, k))
+
+    def w_slice(self, i, k):
+        k = np.asarray(k, float)
+        if len(self.members) == 1:
+            return self.members[0].w_slice(i, k)
+        return implied_w_otm(k, np.maximum(self.otm_slice(i, k), 1e-300))
+
+    def iv_slice(self, i, k):
+        return np.sqrt(np.maximum(self.w_slice(i, k), 0) / self.T[i])
+
+    def calls(self, k, T):
+        return self._avg(lambda m: m.calls(k, T))
+
+    def w(self, k, T):
+        k = np.asarray(k, float)
+        if len(self.members) == 1:
+            return self.members[0].w(k, T)
+        return implied_w(k, self.calls(k, T), hi=50.0)
+
+    def iv(self, k, T):
+        return np.sqrt(self.w(k, T) / T)
+
+    def iv_error(self, i, k):
+        """Posterior sd of the vol: within-model Laplace variance plus the spread between models."""
+        iv = self.iv_slice(i, k)
+        var = sum(w * (m.iv_error(i, k) ** 2 + (m.iv_slice(i, k) - iv) ** 2)
+                  for w, m in zip(self.weights, self.members))
+        return np.sqrt(var)
+
+    check = Surface.check

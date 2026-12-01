@@ -31,10 +31,20 @@ class Config:
     warp: float = 0.75                # knots uniform in u = warp asinh(z / warp)
 
     # --- joint fit (fit.py)
-    lam_grid: tuple = (0.0625, 0.125, 0.25, 0.5, 1.0)  # term-structure prior scales tried (evidence picks)
+    lam_grid: tuple = (0.015625, 0.03125, 0.0625, 0.125, 0.25, 0.5, 1.0)  # term-structure prior scales tried (evidence picks)
     refine_families: bool = True      # after the joint fit, try each expiry one level up / down (evidence)
     refine_window: float = 25.0       # ... only families within this many nats of the expiry's own best
+    search_sweeps: int = 2            # sweeps of conditional family moves over the expiries
+    search_min_gain: float = 1.0      # a family move is taken only if it gains this many nats (smaller gains
+                                      # are left to the model average)
     max_iter: int = 150
+    average_window: float = 10.0      # deliver the evidence-weighted average of every fit within this many nats
+                                      # of the best (0 = the best fit alone)
+
+    # --- events (events.py): jumps on a clean background where the forward ATF variance stands out
+    max_events: int = 2               # 0 = no event search
+    event_ratio: float = 2.0          # candidate intervals: forward ATF variance > event_ratio x the median
+    event_candidates: int = 2         # at most this many candidate intervals per search round
 
     def with_(self, **kw):
         return replace(self, **kw)

@@ -30,7 +30,12 @@ def _qp_active(P, q, A, lo, work):
     Exact for the linearized problem; small because most check points are far from binding."""
     P = P.toarray() if sp.issparse(P) else np.asarray(P)
     P = 0.5 * (P + P.T)
-    A = sp.csr_matrix(A)
+    # scale for conditioning: unit diagonal in the variables, unit-norm constraint rows
+    Ds = 1 / np.sqrt(np.maximum(np.diag(P), 1e-300))
+    P = Ds[:, None] * P * Ds[None, :]; q = Ds * q
+    A = sp.csr_matrix(A) @ sp.diags(Ds)
+    rn = np.sqrt(np.asarray(A.multiply(A).sum(axis=1)).ravel()); rn = np.where(rn > 0, rn, 1.0)
+    A = sp.diags(1 / rn) @ A; lo = lo / rn
     W = np.asarray(sorted(work), int)
     for _ in range(50):
         try:
@@ -43,12 +48,12 @@ def _qp_active(P, q, A, lo, work):
         viol = np.where(A @ d - lo < -1e-12 * (1 + np.abs(lo)))[0]
         if len(viol) == 0:
             y = np.zeros(A.shape[0]); y[W] = lag
-            return d, y, set(W[lag > 0]) | set(np.where(A @ d - lo < 1e-9)[0])
+            return Ds * d, y / rn, set(W[lag > 0]) | set(np.where(A @ d - lo < 1e-9)[0])
         W = np.union1d(W, viol)
     return None, None, set(W)
 
 
-def minimize(lin, x0, max_iter=200, tol=1e-8, mu0=1e-3, feas_tol=1e-9, verbose=False):
+def minimize(lin, x0, max_iter=200, tol=1e-9, tol_abs=1e-4, mu0=1e-3, feas_tol=1e-9, verbose=False):
     """lin(x, need_derivs) -> dict(f, c) and, if need_derivs, also g, H, A. Returns (x, info)."""
     x = np.asarray(x0, float).copy()
     L = lin(x, True)
@@ -88,7 +93,7 @@ def minimize(lin, x0, max_iter=200, tol=1e-8, mu0=1e-3, feas_tol=1e-9, verbose=F
         hist.append(L["f"])
         if verbose:
             print(f"    it {it}: f={L['f']:.6f} gain={gain:.2e} mu={mu:.1e} min c={L['c'].min():.1e} |d|={np.abs(d).max():.1e}")
-        small = small + 1 if gain < tol * max(1.0, abs(L["f"])) else 0
+        small = small + 1 if gain < max(tol_abs, tol * abs(L["f"])) else 0
         if small >= 2 and L["c"].min() >= -feas_tol:
             status = "converged"; break
     return x, dict(status=status, iterations=len(hist), f=L["f"], min_c=float(L["c"].min()), lin=L)

@@ -7,6 +7,7 @@ Conventions used throughout the package:
 """
 import numpy as np
 from scipy.stats import norm
+from scipy.special import ndtr
 
 
 def call(k, w):
@@ -15,9 +16,31 @@ def call(k, w):
     with np.errstate(divide="ignore", invalid="ignore"):
         sw = np.sqrt(np.where(np.isfinite(w), np.maximum(w, 1e-300), 1.0))
         d1 = -k / sw + sw / 2
-        c = norm.cdf(d1) - np.exp(k) * norm.cdf(d1 - sw)
+        c = ndtr(d1) - np.exp(k) * ndtr(d1 - sw)
     c = np.where(w <= 0, np.maximum(1 - np.exp(k), 0.0), c)
     return np.where(np.isinf(w), 1.0, c)
+
+
+def otm(k, w):
+    """Normalized out-of-the-money price: the put for k < 0, the call for k >= 0, accurate in both tails
+    (no cancellation against intrinsic value). w = 0 gives 0."""
+    k = np.asarray(k, float); w = np.asarray(w, float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sw = np.sqrt(np.maximum(w, 1e-300))
+        d1 = -k / sw + sw / 2; d2 = d1 - sw
+        o = np.where(k < 0, np.exp(k) * ndtr(-d2) - ndtr(-d1), ndtr(d1) - np.exp(k) * ndtr(d2))
+    return np.where(w <= 0, 0.0, np.maximum(o, 0.0))
+
+
+def implied_w_otm(k, o, lo=1e-10, hi=50.0, iters=64):
+    """Total implied variance from out-of-the-money prices (see otm), by vectorized bisection."""
+    o = np.asarray(o, float); k = np.broadcast_to(np.asarray(k, float), o.shape)
+    lo = np.full_like(o, lo); hi = np.full_like(o, hi)
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        below = otm(k, mid) < o
+        lo = np.where(below, mid, lo); hi = np.where(below, hi, mid)
+    return 0.5 * (lo + hi)
 
 
 def vega_w(k, w):

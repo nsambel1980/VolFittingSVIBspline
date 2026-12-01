@@ -20,6 +20,8 @@ from .likelihood import VolLikelihood
 from .arbitrage import slice_constraints, check_grid, report
 from .quotes import initial_atf
 from . import sqp
+from .events import event_vols, event_otm
+from .black import implied_w_otm
 
 TAU_GRID = (0.01, 0.03, 0.1, 0.3, 1.0)
 W_SIG0, W_S2, W_LNC2, W_WING = 0.5, 2.0, 1.5, 0.5
@@ -51,9 +53,13 @@ class SlicePosterior:
         self.lik = VolLikelihood(q, blur=blur, pull=pull)
         self.zc = check_grid(self.curve.grid)
         self.sig_ref = q["sigma0"]
+        self.comps = None          # jump mixture of the events before this expiry (set by the joint fit)
 
     # ---- model vols
-    def vols(self, p):
+    def vols(self, p, comps=None):
+        comps = self.comps if comps is None else comps
+        if comps:
+            return event_vols(self.curve, p, self.q["k"], self.q["T"], comps)
         return self.curve.vol(self.q["k"], p)
 
     def jac(self, p, eps=1e-7):
@@ -64,19 +70,25 @@ class SlicePosterior:
         return v0, J
 
     # ---- prior (value, gradient, Hessian; all analytic)
-    def prior(self, p):
+    def prior(self, p, atf=True, wings=True, bumps=True):
+        """-ln prior density in p, its gradient and Hessian (analytic). The pieces can be switched off when the
+        joint fit gives a quantity a term-structure prior instead (each parameter gets exactly one prior):
+        atf: sigma0, s2, c2; wings: C+- (C5 and up); bumps: True (all), False (none), or a matrix N with
+        orthonormal columns: the prior on N' gamma only (the directions the previous expiry does not share)."""
         sig0, s2, c2, Cp, Cm, g = self.curve.split(p)
-        n = len(p); grad = np.zeros(n); H = np.zeros((n, n))
-        # ln sigma0 ~ N(ln sig_ref, W_SIG0^2), density in sigma0 (Jacobian 1/sigma0)
-        a = np.log(sig0 / self.sig_ref)
-        v = 0.5 * (a / W_SIG0) ** 2 + np.log(sig0)
-        grad[0] = (a / W_SIG0 ** 2 + 1) / sig0
-        H[0, 0] = (1 / W_SIG0 ** 2 - a / W_SIG0 ** 2 - 1) / sig0 ** 2
-        v += 0.5 * (s2 / W_S2) ** 2; grad[1] = s2 / W_S2 ** 2; H[1, 1] = 1 / W_S2 ** 2
-        b = np.log(c2)
-        v += 0.5 * (b / W_LNC2) ** 2 + b
-        grad[2] = (b / W_LNC2 ** 2 + 1) / c2; H[2, 2] = (1 / W_LNC2 ** 2 - b / W_LNC2 ** 2 - 1) / c2 ** 2
-        if self.family != "S3":
+        n = len(p); grad = np.zeros(n); H = np.zeros((n, n)); v = 0.0
+        if atf:
+            # ln sigma0 ~ N(ln sig_ref, W_SIG0^2), density in sigma0 (Jacobian 1/sigma0)
+            a = np.log(sig0 / self.sig_ref)
+            v += 0.5 * (a / W_SIG0) ** 2 + np.log(sig0)
+            grad[0] = (a / W_SIG0 ** 2 + 1) / sig0
+            H[0, 0] = (1 / W_SIG0 ** 2 - a / W_SIG0 ** 2 - 1) / sig0 ** 2
+            v += 0.5 * (s2 / W_S2) ** 2; grad[1] = s2 / W_S2 ** 2; H[1, 1] = 1 / W_S2 ** 2
+            b = np.log(c2)
+            v += 0.5 * (b / W_LNC2) ** 2 + b
+            grad[2] = (b / W_LNC2 ** 2 + 1) / c2; H[2, 2] = (1 / W_LNC2 ** 2 - b / W_LNC2 ** 2 - 1) / c2 ** 2
+            v += 1.5 * np.log(2 * np.pi) + np.log(W_SIG0 * W_S2 * W_LNC2)
+        if self.family != "S3" and wings:
             # wings around the S3 wings of the same (s2, c2): Gauss-Newton in (s2, c2, C+, C-)
             r0 = np.sqrt(s2 ** 2 + 2 * c2)
             for idx, C, C0, dC0 in ((3, Cp, 0.5 * (r0 + s2), np.array([0.5 * (s2 / r0 + 1), 0.5 / r0])),
@@ -86,23 +98,32 @@ class SlicePosterior:
                 de = np.zeros(n); de[idx] = 1 / C; de[1:3] = -dC0 / C0
                 grad += e / W_WING ** 2 * de; grad[idx] += 1 / C
                 H += np.outer(de, de) / W_WING ** 2
-            if len(g):
-                v += 0.5 * np.sum((g / self.tau) ** 2) + len(g) * np.log(self.tau)
-                grad[5:] += g / self.tau ** 2; H[5:, 5:] += np.eye(len(g)) / self.tau ** 2
-        # Gaussian normalizers, so that the evidence compares families fairly
-        v += 0.5 * n * np.log(2 * np.pi) + np.log(W_SIG0 * W_S2 * W_LNC2)
-        if self.family != "S3":
-            v += 2 * np.log(W_WING)
+            v += np.log(2 * np.pi) + 2 * np.log(W_WING)
+        if len(g) and bumps is not False:
+            N = np.eye(len(g)) if bumps is True else np.asarray(bumps)
+            if N.shape[1]:
+                h = N.T @ g; r = N.shape[1]
+                v += 0.5 * np.sum((h / self.tau) ** 2) + r * np.log(self.tau) + 0.5 * r * np.log(2 * np.pi)
+                grad[5:] += N @ h / self.tau ** 2; H[5:, 5:] += N @ N.T / self.tau ** 2
         return v, grad, H
 
     def _derivs(self, xi, eps=1e-7):
         fam = self.family; p = from_free(fam, xi); n = len(xi)
-        v0 = self.vols(p); c0 = self.constraints(p)
-        J = np.empty((len(v0), n)); P = np.empty((len(p), n)); A = np.empty((len(c0), n))
+        c0 = self.constraints(p)
+        P = np.empty((len(p), n)); A = np.empty((len(c0), n)); pjs, hs = [], []
         for j in range(n):
             dx = eps * max(1.0, abs(xi[j])); e = np.zeros(n); e[j] = dx
-            pj = from_free(fam, xi + e)
-            J[:, j] = (self.vols(pj) - v0) / dx; P[:, j] = (pj - p) / dx; A[:, j] = (self.constraints(pj) - c0) / dx
+            pj = from_free(fam, xi + e); pjs.append(pj); hs.append(dx)
+            P[:, j] = (pj - p) / dx; A[:, j] = (self.constraints(pj) - c0) / dx
+        if self.comps:                     # after an event: one batched implied-vol inversion for all columns
+            k = self.q["k"]; T = self.q["T"]
+            o = np.concatenate([event_otm(self.curve, pp, k, self.comps) for pp in [p] + pjs])
+            v = np.sqrt(implied_w_otm(np.tile(k, n + 1), np.maximum(o, 1e-300)) / T).reshape(n + 1, len(k))
+            v0 = v[0]; J = ((v[1:] - v0) / np.array(hs)[:, None]).T
+        else:
+            v0 = self.vols(p); J = np.empty((len(v0), n))
+            for j in range(n):
+                J[:, j] = (self.vols(pjs[j]) - v0) / hs[j]
         return p, v0, c0, J, P, A
 
     def linearize(self, xi, need=True):
@@ -147,8 +168,9 @@ class SlicePosterior:
                     atf_curv=self.curve.atf_curvature(p), **report(self.curve, p, self.zc))
 
 
-def fit_ladder(q, families=FAMILIES, grid=None, taus=TAU_GRID, blur=0.25, pull=2.5, verbose=False):
-    """Fit every family of the ladder on one expiry. Returns {family: dict(p, free_energy, tau, stats, by_tau)}."""
+def fit_ladder(q, families=FAMILIES, grid=None, taus=TAU_GRID, blur=0.25, pull=2.5, verbose=False, comps=None):
+    """Fit every family of the ladder on one expiry. Returns {family: dict(p, free_energy, tau, stats, by_tau)}.
+    comps: a fixed jump mixture (events before this expiry); the curve is then the background."""
     grid = grid if grid is not None else BumpGrid()
     sig0, s2, c2 = initial_atf(q)
     out = {}
@@ -157,6 +179,7 @@ def fit_ladder(q, families=FAMILIES, grid=None, taus=TAU_GRID, blur=0.25, pull=2
         rows = []
         for tau in (taus if N_BUMP_FREE[fam] else (None,)):
             post = SlicePosterior(q, fam, tau=tau or 0.1, grid=grid, blur=blur, pull=pull)
+            post.comps = comps
             start = np.r_[sig0, s2, c2] if "S3" not in out else out["S3"]["p"]
             p0 = start if fam == "S3" else SliceCurve("S3", q["T"], grid).embed(start, fam)
             prev = _prev(fam, out)

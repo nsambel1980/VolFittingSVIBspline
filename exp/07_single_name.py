@@ -115,7 +115,8 @@ if res is not None:
     ch = res["checks"]
     out["base"].update(arbitrage_free=ch["arbitrage_free"], min_butterfly=ch["arbitrage"]["min_butterfly"],
                        min_calendar=ch["arbitrage"]["min_calendar"], families=res["record"]["families"],
-                       term_structure_scale=res["record"]["lam"], F=res["record"]["free_energy"])
+                       term_structure_scale=res["record"]["lam"], F=res["record"]["free_energy"],
+                       events=res["record"]["events"], averaged_fits=len(res["record"]["average"]) or 1)
     g0 = iv_grid(res["surface"])
     if a.shocks:
         for sgn in (+1, -1):
@@ -124,7 +125,8 @@ if res is not None:
                 out[key] = m2; continue
             d = iv_grid(r2["surface"]) - g0
             out[key] = dict(seconds=m2["seconds"], iv_move_volpts=float(np.sqrt(np.mean(d ** 2))),
-                            iv_move_max_volpts=float(np.abs(d).max()))
+                            iv_move_max_volpts=float(np.abs(d).max()), families=r2["record"]["families"],
+                            events=r2["record"]["events"])
 Path(a.out).mkdir(parents=True, exist_ok=True)
 json.dump(out, open(Path(a.out) / f"{a.label}.json", "w"), indent=1, default=float)
 print(json.dumps(out, indent=1, default=float))

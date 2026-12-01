@@ -30,9 +30,13 @@ def test_recovers_the_truth_inside_the_quotes(fitted):
 def test_evidence_record(fitted):
     _, res = fitted
     rec = res["record"]
-    assert len(rec["families"]) == 4 and rec["lam"] in CFG.lam_grid
+    assert len(rec["families"]) == 4
     assert [r["lam"] for r in rec["lam_scan"]] == list(CFG.lam_grid)
-    assert rec["free_energy"] == min(r["free_energy"] for r in rec["lam_scan"])
+    assert rec["free_energy"] <= min(r["free_energy"] for r in rec["lam_scan"]) + 1e-9   # the descent only improves
+    assert rec["families"] == ["S3"] * 4                                  # the truth is an SSVI surface
+    if rec["average"]:
+        w = [a["weight"] for a in rec["average"]]
+        assert abs(sum(w) - 1) < 1e-12 and w == sorted(w, reverse=True)
 
 
 def test_complete_surface_is_arbitrage_free_and_continuous(fitted):
@@ -55,6 +59,20 @@ def test_error_bars_are_small_where_quotes_are_dense(fitted):
     sd_atm = surf.iv_error(1, np.array([0.0]))[0]
     sd_far = surf.iv_error(1, np.array([-1.5]))[0]                   # far beyond the quoted strikes
     assert 0 < sd_atm < 1e-3 and sd_far > sd_atm
+
+
+def test_model_average_is_arbitrage_free_and_between_its_members(fitted):
+    from volsurf.surface import MixtureSurface
+    _, res = fitted
+    s = res["surface"]
+    members = s.members if isinstance(s, MixtureSurface) else [s]
+    m = MixtureSurface(members * 2 if len(members) == 1 else members, np.ones(max(len(members), 2)))
+    k = np.linspace(-0.3, 0.2, 21)
+    lo = np.min([x.iv_slice(2, k) for x in m.members], axis=0); hi = np.max([x.iv_slice(2, k) for x in m.members], axis=0)
+    v = m.iv_slice(2, k)
+    assert np.all(v >= lo - 1e-9) and np.all(v <= hi + 1e-9)
+    arb = m.check()
+    assert arb["min_butterfly"] > -1e-10 and arb["min_calendar"] > -1e-10
 
 
 def test_constraints_bind_against_a_calendar_crossing_market():
