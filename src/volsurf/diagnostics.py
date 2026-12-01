@@ -1,136 +1,76 @@
-"""Checks on a fitted exact surface: arbitrage, bid-ask coverage, ATMF / skew gaps, put-wing shape, expiry jumps."""
+"""Checks on a fitted surface: bid-ask coverage (vol and price), errors in half-spreads, arbitrage, error bars."""
 import numpy as np
-from .black import density_from_calls
+
+from .arbitrage import report
 
 
-def coverage(mk, model):
-    """Share of ALL quotes in range (not only the fitted ones) whose model price is inside [bid, ask]
-    (ask-only: at most the ask; bid-only: at least the bid)."""
-    per = []
-    for s in range(model.nT):
-        f = mk["full"][s]; c = model.calls(s, f["k"])
-        per.append((c >= f["c_bid"] - 1e-15) & (c <= f["c_ask"] + 1e-15))
-    return float(np.concatenate(per).mean()), [float(p.mean()) for p in per]
+def quote_score(mk, surf):
+    """Every quote in range (not only the fitted ones), per expiry and in total.
 
-
-def price_score(mk, model):
-    """Price errors in half-spreads on every quote in range, as in a desk's quote check:
-    two-sided (c - mid) / h; ask-only max(c - ask, 0) / h; bid-only max(bid - c, 0) / h.
-    Also counts: two-sided quotes outside [bid, ask], ask-only quotes above the ask, bid-only below the bid."""
-    e, band, ask_b, bid_b, n = [], 0, 0, 0, 0
-    for s in range(model.nT):
-        f = mk["full"][s]; c = model.calls(s, f["k"]); h = f["h"]
-        two = ~f["one_sided"]; ask_only = f["one_sided"] & np.isfinite(f["c_ask"]); bid_only = ~np.isfinite(f["c_ask"])
-        r = np.where(two, (c - np.nan_to_num(f["c_mid"])) / h,
-                     np.where(ask_only, np.maximum(c - f["c_ask"], 0) / h, np.maximum(f["c_bid"] - c, 0) / h))
-        e.append(r); n += len(r)
-        band += int(np.sum(two & ((c < f["c_bid"]) | (c > f["c_ask"]))))
-        ask_b += int(np.sum(ask_only & (c > f["c_ask"]))); bid_b += int(np.sum(bid_only & (c < f["c_bid"])))
-    e = np.concatenate(e)
-    return dict(rows=n, price_rms_h=float(np.sqrt(np.mean(e ** 2))), band_misses=band, ask_breaches=ask_b,
-                bid_breaches=bid_b)
-
-
-def arbitrage(model, x=(-8.0, 6.0)):
-    """Static-arbitrage checks, on the solver grid and on the delivered surface (what iv_exact returns).
-
-    min_density_ratio      solver prices: smallest density / peak density within x in `x` (negative = butterfly).
-                           The grid edges lie >= 12 sd of the last expiry out; next to them the fixed boundary
-                           leaves a thin numerical layer, which is outside this region and never quoted.
-    min_price_change       solver prices: smallest change of any call over any time step (negative = calendar)
-    delivered_butterfly    delivered calls: smallest butterfly C(K-) - 2C(K) + C(K+) on the solver's strike grid,
-                           x = k / sqrt(theta) in `x`, normalized by C(F); in strike K, not log-strike
-    delivered_calendar     delivered calls: smallest C(T_{i+1}, k) - C(T_i, k) at the same k (normalized)
-    baseline_calendar      SSVI baseline: smallest increase of total variance between neighbouring maturities
-                           on a fine grid out to |x| = 10 (negative = the baseline itself has calendar arbitrage)
-    baseline_floored       share of solver nodes where the baseline local variance had to be floored
+    inside        share of quotes whose model vol lies in [bid, ask] (ask-only: below the ask; bid-only: above
+                  the bid); the same as in price, since price is monotone in vol
+    rms_vol_h     RMS (model - mid vol) / vol half-width over two-sided quotes
+    price_rms_h   RMS price error in price half-spreads: two-sided (c - mid) / h; ask-only max(c - ask, 0) / h;
+                  bid-only max(bid - c, 0) / h (the VolLab comparison's metric)
+    band_misses   two-sided quotes outside [bid, ask]; ask_breaches / bid_breaches for one-sided quotes
     """
-    _, hist = model.full_solve(model.a_ref, all_steps=True)
-    kg, K = model.kg, np.exp(model.kg)
-    dens = []
-    for s in range(model.nT):
-        d = density_from_calls(model.cref[s], kg); xs = kg[1:-1] / np.sqrt(model.base.th_i[s])
-        dens.append(d[(xs > x[0]) & (xs < x[1])] if np.any((xs > x[0]) & (xs < x[1])) else d)
-    bf, cal, prev, where = [], [], None, {}
-    for s in range(model.nT):
-        c = model.calls(s, kg); atm = float(model.calls(s, np.array([0.0]))[0])
-        xs = kg / np.sqrt(model.base.th_i[s]); sel = (xs > x[0]) & (xs < x[1])
-        slope = np.diff(c) / np.diff(K)
-        b = np.diff(slope) * np.diff(K)[:-1] / atm            # = C(K-) - 2C(K) + C(K+), relative to the ATM call
-        bs = np.where(sel[1:-1], b, np.inf); j = int(np.argmin(bs)); bf.append(float(bs[j]))
-        if not where or bf[-1] < where["butterfly"][0]:
-            where["butterfly"] = (bf[-1], s, float(kg[j + 1]), float(xs[j + 1]))
-        if prev is not None:
-            d = np.where(sel, c - prev, np.inf); j = int(np.argmin(d)); cal.append(float(d[j]))
-            if "calendar" not in where or cal[-1] < where["calendar"][0]:
-                where["calendar"] = (cal[-1], s, float(kg[j]), float(xs[j]))
-        prev = c
-    model.arbitrage_where = {k: dict(value=v[0], expiry=v[1], k=v[2], x=v[3]) for k, v in where.items()}
-    return dict(min_density_ratio=float(min(d.min() / max(d.max(), 1e-300) for d in dens)),
-                min_price_change=float(np.min(np.diff(hist, axis=0))),
-                delivered_butterfly=float(min(bf)), delivered_calendar=float(min(cal)) if cal else 0.0,
-                baseline_calendar=model.base.calendar_check(), baseline_floored=float(model.frac_floored))
+    per, tot = [], dict(rows=0, inside=0, band_misses=0, ask_breaches=0, bid_breaches=0)
+    e_all, ev_all = [], []
+    for s in range(surf.nT):
+        f = mk["full"][s]; k = f["k"]
+        iv = surf.iv_slice(s, k); c = surf.c_slice(s, k)
+        two = ~f["one_sided"]; ask_only = f["one_sided"] & np.isfinite(f["c_ask"]); bid_only = ~np.isfinite(f["c_ask"])
+        lo = np.nan_to_num(f["iv_bid"], nan=0.0); hi = np.where(np.isnan(f["iv_ask"]), np.inf, f["iv_ask"])
+        ins = (iv >= lo - 1e-12) & (iv <= hi + 1e-12)
+        hv = 0.5 * (hi - lo)
+        ev = np.where(two, (iv - np.nan_to_num(f["iv_mid"])) / np.where(two, hv, 1.0), 0.0)[two]
+        h = f["h"]
+        e = np.where(two, (c - np.nan_to_num(f["c_mid"])) / h,
+                     np.where(ask_only, np.maximum(c - f["c_ask"], 0) / h, np.maximum(f["c_bid"] - c, 0) / h))
+        row = dict(label=mk["info"][s]["label"], T=float(mk["T"][s]), rows=int(len(k)), inside=float(ins.mean()),
+                   rms_vol_h=float(np.sqrt(np.mean(ev ** 2))) if len(ev) else None,
+                   price_rms_h=float(np.sqrt(np.mean(e ** 2))),
+                   band_misses=int(np.sum(two & ~ins)), ask_breaches=int(np.sum(ask_only & ~ins)),
+                   bid_breaches=int(np.sum(bid_only & ~ins)))
+        per.append(row); e_all.append(e); ev_all.append(ev)
+        tot["rows"] += row["rows"]; tot["inside"] += int(ins.sum())
+        for key in ("band_misses", "ask_breaches", "bid_breaches"):
+            tot[key] += row[key]
+    tot["inside"] = tot["inside"] / max(tot["rows"], 1)
+    tot["price_rms_h"] = float(np.sqrt(np.mean(np.concatenate(e_all) ** 2)))
+    tot["rms_vol_h"] = float(np.sqrt(np.mean(np.concatenate(ev_all) ** 2)))
+    return tot, per
 
 
-# min_density_ratio is a grid-accuracy check: far out in the wings (10+ sd) the stretched solver grid leaves
-# relative density errors of ~1e-6 of the peak, i.e. butterflies worth < 1e-8 of the forward. The delivered
-# butterfly and calendar checks below are the economic ones and keep strict tolerances.
-ARB_TOL = dict(min_density_ratio=-1e-5, min_price_change=-1e-9, delivered_butterfly=-1e-9,
-               delivered_calendar=-1e-9, baseline_calendar=-1e-10)
-
-
-def arbitrage_ok(arb):
-    """True when every check in `arb` is above its tolerance. Floored baseline nodes are reported
-    (baseline_floored) but are not arbitrage: a floor raises a non-positive local variance to a tiny positive
-    one, which keeps the solve arbitrage-free."""
-    return all(arb[k] >= v for k, v in ARB_TOL.items())
-
-
-def arbitrage_failures(arb):
-    """The checks that fail, with their values and tolerances."""
-    return {k: (arb[k], v) for k, v in ARB_TOL.items() if arb[k] < v}
-
-
-def local_vol_ratio(model):
-    nx = model.n_x
-    nu = np.array([model.nu_basis(t) @ model.a_ref[nx:] for t in model.tg])
-    return float(np.exp(nu.min())), float(np.exp(nu.max()))
-
-
-def put_wing(model, maturities=(0.1, 0.25, 0.5, 1.0, 2.0), x=(-3.5, -1.0)):
-    """Local maxima of local vol in the put wing (SPX should have none) and the largest local vol there."""
-    xs = np.linspace(x[0], x[1], 251); maxima = 0; vmax = 0.0
-    for t in maturities:
-        lv = 100 * model.local_vol(t, xs)
-        d = np.diff(lv); maxima += int(np.sum((d[:-1] > 0) & (d[1:] <= 0))); vmax = max(vmax, float(lv.max()))
-    return dict(local_maxima=maxima, max_local_vol=vmax)
-
-
-def expiry_jumps(model, x=(-3.0, 2.0)):
-    """Largest local-vol jump (vol points) across each interior expiry."""
-    xs = np.linspace(x[0], x[1], 101); out = []
-    for Ti in model.Tn[1:-1]:
-        lv = []
-        for t in (Ti * (1 - 2e-3), Ti * (1 + 2e-3)):
-            k = xs * np.sqrt(model.base.theta(t)); v0, _ = model.base.v0(k, t)
-            nu = model.nu_basis(t, k) @ model.a_ref[model.n_x:]
-            lv.append(100 * np.sqrt(v0 * np.exp(nu)))
-        out.append(float(np.max(np.abs(lv[1] - lv[0]))))
+def slice_report(surf):
+    """Per expiry: family, ATF vol, skew and curvature, wing slopes (Lee <= 2), smallest Durrleman g."""
+    out = []
+    for i, (c, p) in enumerate(zip(surf.curves, surf.p)):
+        r = report(c, p, surf.jp.sl[i].zc)
+        sig0, s2, c2, Cp, Cm, g = c.split(p)
+        out.append(dict(family=c.family, sigma0=float(sig0), s2=float(s2), c2=float(c2), C_put=float(Cm),
+                        C_call=float(Cp), **r))
     return out
 
 
-def summary(mk, model):
-    from .relinearize import gap_summary
-    inside, by = coverage(mk, model)
-    gaps = gap_summary(model)
-    b = model.base; ch = b.checks()
-    arb = arbitrage(model)
-    return dict(inside_all=inside, inside_by_expiry=by, atmf_gap_volpts=gaps[0], skew_change=gaps[1],
-                **price_score(mk, model),
-                **arb, arbitrage_free=arbitrage_ok(arb), arbitrage_failures=arbitrage_failures(arb),
-                arbitrage_worst_at=getattr(model, "arbitrage_where", {}),
-                calendar_ok=bool(ch["calendar_ok"]), local_var_ratio=local_vol_ratio(model), put_wing=put_wing(model),
-                expiry_jumps_volpts=expiry_jumps(model), first_slice_min_coef=float(model.a_ref[:model.n_x].min()),
-                butterfly_ok=bool(ch["butterfly_ok"].all()),
-                wing_slopes_put=[float(x) for x in ch["wing_slope_put"]],
-                wing_slopes_call=[float(x) for x in ch["wing_slope_call"]])
+def error_bars(surf, x=(-3.0, -1.0, 0.0, 1.0)):
+    """Posterior sd of the implied vol (vol points) at a few ATM standard deviations, per expiry."""
+    if surf.cov is None:
+        return None
+    out = []
+    for i in range(surf.nT):
+        k = np.array(x) * np.sqrt(surf.theta[i])
+        out.append([float(v) for v in 100 * surf.iv_error(i, k)])
+    return dict(x=list(x), volpts=out)
+
+
+ARB_TOL = dict(min_butterfly=-1e-9, min_calendar=-1e-9)     # normalized prices: rounding level
+
+
+def summary(mk, surf):
+    tot, per = quote_score(mk, surf)
+    arb = surf.check()
+    sl = slice_report(surf)
+    ok = arb["min_butterfly"] >= ARB_TOL["min_butterfly"] and arb["min_calendar"] >= ARB_TOL["min_calendar"] \
+        and all(s["min_g"] >= -1e-9 and s["lee_put"] <= 2 and s["lee_call"] <= 2 for s in sl)
+    return dict(**tot, by_expiry=per, arbitrage=arb, arbitrage_free=bool(ok), slices=sl, error_bars=error_bars(surf))

@@ -11,6 +11,7 @@ import numpy as np
 F_MIN = 0.01          # f = sigma^2 / sigma0^2 at least this anywhere on the grid
 LEE_MAX = 1.95
 EPS = 1e-4
+G_MIN = 1e-3        # butterfly margin: g >= G_MIN on the check grid keeps g >= 0 between its points
 
 
 def check_grid(grid, per_interval=12, beyond=3.0):
@@ -29,7 +30,7 @@ def slice_constraints(curve, p, zc):
     if min(c2, Cp, Cm, Cp - s2, Cm + s2) <= 0:        # the hyperbola does not exist: report only the above
         return np.r_[out[0], np.full(2 * len(zc), -1.0)]
     f0 = curve.f(zc, p)[0]
-    out += [f0 - F_MIN, curve.butterfly_g(zc, p)]
+    out += [f0 - F_MIN, curve.butterfly_g(zc, p) - G_MIN]
     return np.concatenate(out)
 
 

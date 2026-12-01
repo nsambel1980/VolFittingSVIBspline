@@ -11,26 +11,50 @@ step and lowered on an accepted one. H is the Gauss-Newton Hessian (positive sem
 import numpy as np
 import scipy.sparse as sp
 import osqp
+import quadprog
 
 
 def _qp(P, q, A, lo, warm=None, eps=1e-9):
     m = osqp.OSQP()
     P = sp.triu(sp.csc_matrix(P), format="csc"); A = sp.csc_matrix(A)
     m.setup(P=P, q=q, A=A, l=lo, u=np.full(len(lo), np.inf), verbose=False, eps_abs=eps, eps_rel=eps,
-            max_iter=20000, polish=False)
+            max_iter=20000, polishing=False)
     if warm is not None:
         m.warm_start(x=warm)
     r = m.solve()
     return r.x, r.y, r.info.status
 
 
-def minimize(lin, x0, max_iter=200, tol=1e-9, mu0=1e-3, feas_tol=1e-9, verbose=False):
+def _qp_active(P, q, A, lo, work):
+    """Dense QP by Goldfarb-Idnani (quadprog) on a working set of rows, growing it until every row holds.
+    Exact for the linearized problem; small because most check points are far from binding."""
+    P = P.toarray() if sp.issparse(P) else np.asarray(P)
+    P = 0.5 * (P + P.T)
+    A = sp.csr_matrix(A)
+    W = np.asarray(sorted(work), int)
+    for _ in range(50):
+        try:
+            if len(W):
+                d, *_, lag, act = quadprog.solve_qp(P, -q, A[W].toarray().T, lo[W], 0)
+            else:
+                d, lag = np.linalg.solve(P, -q), np.zeros(0)
+        except (ValueError, np.linalg.LinAlgError):              # e.g. linearized constraints inconsistent
+            return None, None, set(W)
+        viol = np.where(A @ d - lo < -1e-12 * (1 + np.abs(lo)))[0]
+        if len(viol) == 0:
+            y = np.zeros(A.shape[0]); y[W] = lag
+            return d, y, set(W[lag > 0]) | set(np.where(A @ d - lo < 1e-9)[0])
+        W = np.union1d(W, viol)
+    return None, None, set(W)
+
+
+def minimize(lin, x0, max_iter=200, tol=1e-8, mu0=1e-3, feas_tol=1e-9, verbose=False):
     """lin(x, need_derivs) -> dict(f, c) and, if need_derivs, also g, H, A. Returns (x, info)."""
     x = np.asarray(x0, float).copy()
     L = lin(x, True)
     mu, rho = mu0, 10.0
     merit = lambda R: R["f"] + rho * np.sum(np.maximum(0.0, -R["c"]))
-    hist = []
+    hist = []; work_prev = set(); small = 0
     status = "max_iter"
     for it in range(max_iter):
         H = L["H"]; Hd = H.diagonal() if sp.issparse(H) else np.diag(H)
@@ -38,7 +62,10 @@ def minimize(lin, x0, max_iter=200, tol=1e-9, mu0=1e-3, feas_tol=1e-9, verbose=F
         accepted = False
         for _ in range(30):
             P = (H + mu * sp.diags(D)) if sp.issparse(H) else H + mu * np.diag(D)
-            d, y, st = _qp(P, L["g"], L["A"], -L["c"])
+            work = set(np.where(L["c"] < 1e-8)[0]) | work_prev
+            d, y, work_new = _qp_active(P, L["g"], L["A"], -L["c"], work)
+            if d is None:                                          # fall back to OSQP on the full problem
+                d, y, st = _qp(P, L["g"], L["A"], -L["c"]); work_new = set()
             if d is None or not np.all(np.isfinite(d)):
                 mu *= 10; continue
             if y is not None and np.all(np.isfinite(y)):
@@ -55,12 +82,13 @@ def minimize(lin, x0, max_iter=200, tol=1e-9, mu0=1e-3, feas_tol=1e-9, verbose=F
         if not accepted:
             status = "no_progress"; break
         x = x + d
-        gain = act
+        gain = act; work_prev = work_new
         L = lin(x, True)
         mu = max(mu / 3, 1e-12)
         hist.append(L["f"])
         if verbose:
             print(f"    it {it}: f={L['f']:.6f} gain={gain:.2e} mu={mu:.1e} min c={L['c'].min():.1e} |d|={np.abs(d).max():.1e}")
-        if gain < tol * max(1.0, abs(L["f"])) and L["c"].min() >= -feas_tol:
+        small = small + 1 if gain < tol * max(1.0, abs(L["f"])) else 0
+        if small >= 2 and L["c"].min() >= -feas_tol:
             status = "converged"; break
     return x, dict(status=status, iterations=len(hist), f=L["f"], min_c=float(L["c"].min()), lin=L)
