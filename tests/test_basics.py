@@ -5,11 +5,11 @@ from scipy.interpolate import BSpline
 
 from volsurf.splines import full_bspline_basis, uniform_knots
 from volsurf.black import call, implied_w, durrleman, density_from_calls
-from volsurf.ssvi import SSVISlices, ssvi_w, psi_law
-from volsurf.likelihood import neg_log_lik
+from volsurf.synthetic import ssvi_w, psi_law
+from volsurf.likelihood import VolLikelihood
 from volsurf.market import build_market_from_rows, build_market_from_vols, load_vol_csv
 from volsurf.config import Config
-from conftest import true_q, T_SYN, synthetic_quotes, FAST
+from conftest import synthetic_quotes, FAST
 import pytest
 
 
@@ -45,56 +45,21 @@ def test_durrleman_density_is_a_martingale_density():
     np.testing.assert_allclose(q_fd[big], q[1:-1][big], rtol=2e-3)
 
 
-# ---------------------------------------------------------------- SSVI
-def test_ssvi_atm_level_and_skew_are_the_parameters():
-    b = SSVISlices(T_SYN, true_q())
-    for s, T in enumerate(T_SYN):
-        assert abs(b.w0(np.array([0.0]), T)[0] - b.th_i[s]) < 1e-14
-        h = 1e-6; d = (b.w0(np.array([h]), T)[0] - b.w0(np.array([-h]), T)[0]) / (2 * h)
-        assert abs(d - b.sk_i[s]) < 1e-7
-    assert b.checks()["butterfly_ok"].all()
-
-
-def test_smooth_skew_interpolation_removes_local_vol_jumps():
-    from volsurf.ssvi import project_calendar
-    q = true_q(); q[4:8] *= np.array([1.0, 1.1, 0.95, 1.05])  # uneven skew term structure, within the
-    q = project_calendar(q, 4)                                # calendar conditions (at their limit the skew
-                                                              # path must kink: a real feature, not smoothing)
-    xs = np.linspace(-2, 1.5, 51)
-    def max_jump(kind):
-        b = SSVISlices(T_SYN, q, kind); out = []
-        for Ti in T_SYN[1:-1]:
-            v = [np.sqrt(b.v0(xs * np.sqrt(b.theta(t)), t)[0]) for t in (Ti * (1 - 5e-4), Ti * (1 + 5e-4))]
-            out.append(100 * np.abs(v[1] - v[0]).max())
-        return max(out)
-    assert max_jump("pchip") < 0.2                            # continuous: shrinks with the window
-    assert max_jump("linear") > 20 * max_jump("pchip")
-
-
-def test_baseline_has_no_calendar_arbitrage_between_or_beyond_expiries():
-    from volsurf.ssvi import calendar_gaps
-    q = true_q(); b = SSVISlices(T_SYN, q)
-    assert b.checks()["calendar_ok"]
-    assert b.calendar_check() > -1e-12                       # whole surface, x in [-10, 10], 0.005y to 1.5y
-    # wing slopes that cross between expiries are flagged and penalized
-    bad = q.copy(); bad[5] = -0.3 * bad[5]                   # second expiry: put wing flatter than the first
-    assert not SSVISlices(T_SYN, bad).checks()["calendar_ok"]
-    from volsurf.ssvi import penalty
-    assert penalty(bad, 4) > 1e3 * max(penalty(q, 4), 1e-9)
-
-
 # ---------------------------------------------------------------- likelihood
+def _lik(lo, hi, mid, h, two):
+    return VolLikelihood(dict(lo=np.asarray(lo, float), hi=np.asarray(hi, float), mid=np.asarray(mid, float),
+                              h=np.asarray(h, float), two=np.asarray(two, bool)))
+
+
 def test_likelihood_derivatives_match_finite_differences():
-    bid, ask, s = np.full(5, 0.20), np.full(5, 0.202), 0.0005
-    m = np.array([0.195, 0.1995, 0.201, 0.2025, 0.21])
-    f, g, h = neg_log_lik(m, bid, ask, s)
-    e = 1e-7
-    g_fd = (neg_log_lik(m + e, bid, ask, s)[0] - neg_log_lik(m - e, bid, ask, s)[0]) / (2 * e)
-    np.testing.assert_allclose(g, g_fd, rtol=1e-4, atol=1e-2)
-    e = 1e-5
-    h_fd = (neg_log_lik(m + e, bid, ask, s)[1] - neg_log_lik(m - e, bid, ask, s)[1]) / (2 * e)
-    np.testing.assert_allclose(h, np.maximum(h_fd, 0), rtol=1e-3, atol=1.0)
-    assert abs(g[2]) < 1e-3 * abs(g[0])                    # flat in the middle of the spread
+    L = _lik([0.2, 0, 0.3, 0.2], [0.21, 0.5, np.inf, 0.21], [0.205, np.nan, np.nan, 0.205],
+             [0.005, 0.005, 0.01, 0.005], [1, 0, 0, 1])
+    for s in (0.1, 0.2, 0.205, 0.25, 0.45, 0.55, 0.9):
+        v, d1, d2 = L.terms(np.full(4, s)); e = 1e-6
+        vp, vm = L.terms(np.full(4, s + e))[0], L.terms(np.full(4, s - e))[0]
+        np.testing.assert_allclose((vp - vm) / (2 * e), d1, rtol=1e-6, atol=1e-4)
+        np.testing.assert_allclose((vp - 2 * v + vm) / e ** 2, d2, rtol=1e-4, atol=1.0)
+        assert np.all(np.isfinite(v)) and np.all(d2 >= 0)
 
 
 # ---------------------------------------------------------------- market: put-call parity
@@ -139,7 +104,7 @@ def test_vols_give_the_same_market_as_prices():
 
 
 def test_vol_csv_round_trip(tmp_path):
-    expiries = synthetic_quotes(FAST, n_all=30)[0]
+    expiries = synthetic_quotes(FAST, n_all=30)
     path = tmp_path / "vols.csv"
     with open(path, "w") as fh:
         fh.write("T,k,iv_bid,iv_ask\n")
@@ -155,7 +120,7 @@ def test_vol_csv_round_trip(tmp_path):
 
 
 def test_mid_vols_only_and_input_checks():
-    e = synthetic_quotes(FAST, n_all=30)[0][1]
+    e = synthetic_quotes(FAST, n_all=30)[1]
     mk = build_market_from_vols([dict(T=e["T"], k=e["k"], iv_mid=e["iv_mid"])], FAST)
     assert np.all(mk["c_ask"] - mk["c_bid"] > 0) and np.all(mk["iv_ask"] - mk["iv_bid"] < 1e-4)
     mk = build_market_from_vols([dict(T=e["T"], k=e["k"], iv_mid=e["iv_mid"], half_spread=0.002)], FAST)
@@ -171,15 +136,16 @@ def test_mid_vols_only_and_input_checks():
 # ---------------------------------------------------------------- one-sided quotes
 def test_one_sided_likelihood_is_censored():
     m = np.array([0.15, 0.2, 0.25, 0.3])
-    f_ask, g_ask, _ = neg_log_lik(m, np.zeros(4), np.full(4, 0.22), 0.0005)        # ask only: [0, ask]
-    f_bid, g_bid, _ = neg_log_lik(m, np.full(4, 0.22), np.full(4, np.inf), 0.0005)  # bid only: [bid, inf)
-    assert np.all(np.isfinite(f_ask)) and np.all(np.isfinite(f_bid))
-    assert f_ask[0] == f_ask[1] and f_ask[3] > f_ask[2] > f_ask[1]                   # flat below the ask
-    assert f_bid[2] == f_bid[3] == 0 and f_bid[0] > f_bid[1] > 0                     # flat above the bid
+    ask = _lik(np.zeros(4), np.full(4, 0.22), np.full(4, np.nan), np.full(4, 0.002), np.zeros(4))
+    bid = _lik(np.full(4, 0.22), np.full(4, np.inf), np.full(4, np.nan), np.full(4, 0.002), np.zeros(4))
+    fa, fb = ask.terms(m)[0], bid.terms(m)[0]
+    assert np.all(np.isfinite(fa)) and np.all(np.isfinite(fb))
+    assert fa[0] < 1e-12 and fa[1] < 1e-9 and fa[3] > fa[2] > 1                       # flat below the ask
+    assert fb[2] < 1e-12 and fb[3] < 1e-12 and fb[0] > fb[1] > 1                       # flat above the bid
 
 
 def test_one_sided_quotes_enter_from_prices_and_vols():
-    e = synthetic_quotes(FAST, n_all=40)[0][2]
+    e = synthetic_quotes(FAST, n_all=40)[2]
     b, a = e["iv_bid"].copy(), e["iv_ask"].copy()
     wing = np.arange(len(b)) < 6; b[wing] = np.nan                      # deep puts: ask only
     a[-3:] = np.nan                                                      # far calls: bid only

@@ -14,7 +14,14 @@ far out of the money. Both calls and puts are listed, so the forward comes from 
 import datetime as dt
 import numpy as np
 from .black import durrleman, implied_w
-from .ssvi import ssvi_w, psi_law
+
+
+def psi_law(th, eta, gam):
+    return eta * th ** (1 - gam) * (1 + th) ** (gam - 1)
+
+
+def ssvi_w(k, th, psi, rho):
+    return 0.5 * (th + rho * psi * k + np.sqrt((psi * k + th * rho) ** 2 + th ** 2 * (1 - rho ** 2)))
 
 QUOTE_TIME = dt.datetime(2026, 11, 20, 16, 0)
 

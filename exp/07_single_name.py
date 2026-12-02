@@ -4,10 +4,9 @@ fitted on ALL rows and scored with the metrics of the VolLab comparison.
   price RMS / h      root-mean-square price error in half-spreads on every out-of-the-money row:
                      two-sided -> (c - mid) / h;  ask-only -> max(c - ask, 0) / h  (h = ask / 2 there)
   band / ask misses  two-sided rows priced outside [bid, ask];  ask-only rows priced above the ask
-  IV error           RMS model - true implied vol on two-sided rows (vol points)
-  strike / week bend RMS second differences of local vol: 0.025 log-strike apart at fixed time, and at 1/4,
-                     1/2, 3/4 of each expiry interval scaled to a 7-day spacing; on supported / weak cells
-  shock move         RMS change of local vol after refitting with mids moved by +-0.1 half-spread
+  IV error           RMS and max model - true implied vol on two-sided rows (vol points)
+  shock move         RMS change of the implied vol surface (vol points) on a fixed (k, T) grid between the first
+                     and last expiry, after refitting with mids moved by +-0.1 half-spread
 usage: python exp/07_single_name.py [--src DIR] [--label NAME] [--shocks] [--config key=value ...]
 Writes results/single_name/<label>.json.
 """
@@ -54,11 +53,11 @@ def config(expiries):
 
 
 def model_calls(model, s, k):
-    return model.calls(s, k) if hasattr(model, "calls") else call(k, model.w_exact(s, k))
+    return model.c_slice(s, k)
 
 
 def score(bk, res):
-    mk, model = res["mk"], res["model"]
+    mk, model = res["mk"], res["surface"]
     F = {q.get("ymd", q["label"]): q["F"] for q in mk["info"]}
     ymds = [y for _, y in bk["expiries"]]
     truth = {(r["ymd"], r["K"]): r for r in bk["true_rows"]}
@@ -89,32 +88,10 @@ def score(bk, res):
 KS = np.arange(-0.6, 0.401, 0.025)
 
 
-def lv_cells(model):
-    """Local vol at the quarter / half / three-quarter times of every interval, on a fixed log-strike grid."""
-    out = []
-    Tn = model.Tn
-    for i in range(len(Tn) - 1):
-        a_, b_ = Tn[i], Tn[i + 1]; ts = [a_ + (b_ - a_) * f for f in (0.25, 0.5, 0.75)]
-        lv, sup = [], []
-        for t in ts:
-            th = model.base.theta(t); x = KS / np.sqrt(th)
-            lv.append(100 * model.local_vol(t, x)); sup.append(model.supported(t, x))
-        out.append(dict(ts=ts, lv=np.array(lv), sup=np.array(sup)))
-    return out
-
-
-def roughness(cells):
-    sb_s, sb_w, wb_s, wb_w = [], [], [], []
-    for c in cells:
-        lv, sup = c["lv"], c["sup"]
-        b = lv[:, :-2] - 2 * lv[:, 1:-1] + lv[:, 2:]; m = sup[:, :-2] & sup[:, 1:-1] & sup[:, 2:]
-        sb_s += list(b[m]); sb_w += list(b[~m])
-        dt_ = c["ts"][1] - c["ts"][0]
-        wb = (lv[0] - 2 * lv[1] + lv[2]) * (7 / 365 / dt_) ** 2; m = sup.all(0)
-        wb_s += list(wb[m]); wb_w += list(wb[~m])
-    rms = lambda v: float(np.sqrt(np.mean(np.square(v)))) if len(v) else None
-    return dict(strike_bend_supported=rms(sb_s), strike_bend_weak=rms(sb_w), week_bend_supported=rms(wb_s),
-                week_bend_weak=rms(wb_w), lv_max=float(max(np.nanmax(c["lv"]) for c in cells)))
+def iv_grid(surf):
+    """Implied vol (vol points) on a fixed grid: KS x eight times between the first and the last expiry."""
+    ts = np.exp(np.linspace(np.log(surf.T[0]), np.log(surf.T[-1]), 8))
+    return np.array([100 * surf.iv(KS, t) for t in ts])
 
 
 def fit(shock=0.0):
@@ -135,24 +112,21 @@ out = dict(label=a.label, config=a.config)
 bk, res, meta = fit(); out["base"] = meta
 if res is not None:
     out["base"].update(score(bk, res))
-    cells = lv_cells(res["model"]); out["base"].update(roughness(cells))
     ch = res["checks"]
-    out["base"].update({k: ch[k] for k in ch if k in ("arbitrage_free", "min_density_ratio", "min_price_change",
-                                                       "delivered_butterfly", "delivered_calendar",
-                                                       "baseline_calendar", "baseline_floored")})
-    out["base"]["K"] = int(res["fit"]["K"]); out["base"]["F"] = float(res["fit"]["F"])
+    out["base"].update(arbitrage_free=ch["arbitrage_free"], min_butterfly=ch["arbitrage"]["min_butterfly"],
+                       min_calendar=ch["arbitrage"]["min_calendar"], families=res["record"]["families"],
+                       term_structure_scale=res["record"]["lam"], F=res["record"]["free_energy"],
+                       events=res["record"]["events"], averaged_fits=len(res["record"]["average"]) or 1)
+    g0 = iv_grid(res["surface"])
     if a.shocks:
         for sgn in (+1, -1):
             _, r2, m2 = fit(0.1 * sgn); key = "shock+" if sgn > 0 else "shock-"
             if r2 is None:
                 out[key] = m2; continue
-            c2 = lv_cells(r2["model"])
-            d_s, d_w = [], []
-            for c, cc in zip(cells, c2):
-                d = cc["lv"] - c["lv"]; m = c["sup"] & cc["sup"]
-                d_s += list(d[m]); d_w += list(d[~m])
-            out[key] = dict(seconds=m2["seconds"], lv_move_supported=float(np.sqrt(np.mean(np.square(d_s)))),
-                            lv_move_weak=float(np.sqrt(np.mean(np.square(d_w)))))
+            d = iv_grid(r2["surface"]) - g0
+            out[key] = dict(seconds=m2["seconds"], iv_move_volpts=float(np.sqrt(np.mean(d ** 2))),
+                            iv_move_max_volpts=float(np.abs(d).max()), families=r2["record"]["families"],
+                            events=r2["record"]["events"])
 Path(a.out).mkdir(parents=True, exist_ok=True)
 json.dump(out, open(Path(a.out) / f"{a.label}.json", "w"), indent=1, default=float)
 print(json.dumps(out, indent=1, default=float))

@@ -1,35 +1,30 @@
-"""Fit every chain in DATA_DIR with the default configuration.
+"""Fit every chain in DATA_DIR with the SPX study configuration.
 
-Writes results/days/<YYYYMMDD>/{parameters,summary,config}.json, modes.npz, fit_vs_bidask.png and
-localvol_slices.png, plus results/days/localvol_3d.png and results/days/summary.md across days.
+Writes results/days/<YYYYMMDD>/{parameters,summary,config}.json, fit_vs_bidask.png, smiles.png and
+surface_3d.png, plus results/days/summary.md across days.
 """
-import numpy as np
 from _common import chains, day_of, out_dir, markdown_table
-from volsurf import Config, run_day, save_day
+from volsurf import run_day, save_day
 from volsurf.config import SPX_STUDY
-from volsurf.fit import baseline
-from volsurf.plotting import fit_vs_bidask, localvol_slices, localvol_3d
+from volsurf.plotting import fit_vs_bidask, smiles, surface_3d
 
 cfg = SPX_STUDY
-models, labels, rows = [], [], []
+rows = []
 for path in chains():
     day = day_of(path); print(f"{day}:")
     res = run_day(path, cfg)
     out = save_day(res, cfg, out_dir("days", day))
-    mk, model = res["mk"], res["model"]
-    fit_vs_bidask(mk, model, out / "fit_vs_bidask.png", f"SPX {mk['quote_time']}: fit relative to mid vol",
-                  baseline=baseline(mk, res["base"]["q"], cfg))
-    localvol_slices([model], [f"SPX {mk['quote_time']}"], out / "localvol_slices.png")
-    models.append(model); labels.append(f"SPX {mk['quote_time']}")
-    c = res["checks"]
-    rows.append([day, len(mk["k"]), res["fit"]["K"], f"{100 * c['inside_all']:.1f}%", f"{c['price_rms_h']:.2f}",
-                 c["band_misses"], c["ask_breaches"], f"{c['atmf_gap_volpts']:.3f}",
-                 "yes" if c["arbitrage_free"] else f"no: {list(c['arbitrage_failures'])}",
-                 f"{max(c['expiry_jumps_volpts']):.2f}", f"{res['minutes']:.1f}"])
-    print(f"  inside {100 * c['inside_all']:.1f}%, {res['minutes']:.1f} min")
-
-localvol_3d(models, labels, out_dir("days") / "localvol_3d.png")
+    mk, surf, c, rec = res["mk"], res["surface"], res["checks"], res["record"]
+    name = f"SPX {mk['quote_time']}"
+    fit_vs_bidask(mk, surf, out / "fit_vs_bidask.png", f"{name}: fit relative to mid vol")
+    smiles(mk, surf, out / "smiles.png", f"{name}: fitted smiles and mid vols")
+    surface_3d(surf, out / "surface_3d.png", f"{name}: implied volatility")
+    eb = c["error_bars"]["volpts"]
+    rows.append([day, c["rows"], " ".join(rec["families"]), f"{rec['lam']:g}", f"{rec['free_energy']:.1f}",
+                 f"{100 * c['inside']:.2f}%", f"{c['price_rms_h']:.2f}", c["band_misses"], c["ask_breaches"],
+                 "yes" if c["arbitrage_free"] else "no", f"{max(r[2] for r in eb):.3f}", f"{res['minutes']:.1f}"])
 (out_dir("days") / "summary.md").write_text(markdown_table(rows, [
-    "day", "quotes", "modes", "inside bid-ask", "price RMS (half-spreads)", "band misses", "ask breaches",
-    "ATMF gap (vol pts)", "arbitrage-free", "max expiry jump (vol pts)", "minutes"]))
+    "day", "quotes", "families (by expiry)", "term-structure scale", "free energy", "inside bid-ask",
+    "price RMS (half-spreads)", "band misses", "ask breaches", "arbitrage-free", "max ATF error bar (vol pts)",
+    "minutes"]))
 print(open(out_dir("days") / "summary.md").read())
